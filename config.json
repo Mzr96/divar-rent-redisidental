@@ -1,6 +1,35 @@
 {
-  "search_urls": [
-    "https://divar.ir/s/tehran/rent-residential?districts=68%2C67%2C86%2C940%2C71%2C1028%2C72%2C941%2C70%2C74&credit=-3000000000&rent=-100000000"
+  "searches": [
+    {
+      "name": "اجاره",
+      "kind": "rent",
+      "enabled": false,
+      "url": "https://divar.ir/s/tehran/rent-residential?districts=68%2C67%2C86%2C940%2C71%2C1028%2C72%2C941%2C70%2C74&credit=-3000000000&rent=-100000000"
+    },
+    {
+      "name": "تارا و رانا پلاس",
+      "kind": "car",
+      "enabled": true,
+      "max_pages": 60,
+      "url": "https://divar.ir/s/tehran/car?brand_model=Tara%20Manual%2CRunna%20Plus-normal%2CRunna%20Plus%20TU5P%2CRunna%20Plus%20P",
+      "exclude_new": true,
+      "filters": {
+        "max_price": null,
+        "min_year": null,
+        "max_km": null
+      }
+    },
+    {
+      "name": "کیس گیمینگ",
+      "kind": "pc",
+      "enabled": true,
+      "max_pages": 60,
+      "url": "https://divar.ir/s/tehran/desktops?q=%DA%AF%DB%8C%D9%85%DB%8C%D9%86%DA%AF",
+      "filters": {
+        "max_price": null,
+        "min_price": null
+      }
+    }
   ],
   "max_pages": 100,
   "request_interval_seconds": 2,
@@ -9,7 +38,10 @@
   "timezone": "Asia/Tehran",
   "schedule": {
     "interval_minutes": 60,
-    "quiet_hours": ["00:00", "10:00"]
+    "quiet_hours": [
+      "00:00",
+      "10:00"
+    ]
   },
   "filters": {
     "max_deposit": null,
@@ -19,7 +51,11 @@
     "max_area": null,
     "min_rooms": null
   },
-  "exclude_terms": ["همخانه", "هم خانه", "خوابگاه"],
+  "exclude_terms": [
+    "همخانه",
+    "هم خانه",
+    "خوابگاه"
+  ],
   "exclude_agencies": false,
   "min_plausible_monthly_cost": 1000000,
   "report_path": "report.html",

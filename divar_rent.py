@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-divar_rent.py — کرال آگهی‌های اجاره دیوار، یکی‌کردن آگهی‌های تکراری
-و نمایش ارزان‌ترین نسخه‌ی هر خانه.
+divar_rent.py — کرال آگهی‌های دیوار، یکی‌کردن آگهی‌های تکراری و گزارش.
+اجاره‌ی خانه: ارزان‌ترین نسخه‌ی هر خانه. خودرو و کیس (goods.py): ارزش‌گذاری هر آگهی نسبت به بازار.
 
 اجرا:
     pip install requests pillow
@@ -51,8 +51,22 @@ CITY_SLUGS = {
     "yazd": "16", "ardabil": "17", "bandar-abbas": "18", "qazvin": "19", "zanjan": "20",
 }
 
+KINDS = ("rent", "car", "pc")
+KIND_NAMES = {"rent": "اجاره", "car": "خودرو", "pc": "کیس"}
+# تنظیمات پیش‌فرض هر نوع جست‌وجو؛ روی تنظیمات کلی می‌نشینند و خود جست‌وجو می‌تواند عوضشان کند.
+KIND_DEFAULTS = {
+    "rent": {},
+    "car": {"exclude_terms": ["حواله", "اقساط", "اقساطی", "قسطی", "پیش پرداخت", "مزایده"],
+            "exclude_agencies": False, "exclude_new": True, "filters": {}, "max_images_per_post": 3},
+    "pc": {"exclude_terms": ["با هر بودجه", "اسمبل سفارشی", "اجاره", "خریدار انواع", "خریدار کیس",
+                             "خریدار سیستم", "خریدار کامپیوتر", "خریدار و فروشنده", "خریدار قطعات", "خرید کیس",
+                             "خرید سیستم", "خرید و فروش", "اقساط", "اقساطی", "قسطی", "اقسا طی"],
+           "exclude_agencies": False, "filters": {}, "min_plausible_price": 5_000_000, "max_images_per_post": 3},
+}
+
 DEFAULT_CONFIG = {
     "search_urls": [],
+    "searches": [],
     "max_pages": 5,
     "request_interval_seconds": 2.0,
     "conversion_rate_monthly": 0.03,
@@ -223,13 +237,14 @@ class Divar:
 # ------------------------------------------------------------------ URL → درخواست جست‌وجو
 
 SKIP_PARAMS = {"map_bbox", "map_place_hash", "map_interacted", "page"}
-CORE_KEYS = {"category", "districts", "bbox"}
+CORE_KEYS = {"category", "districts", "bbox", "brand_model"}
 
 # نام دسته در آدرس سایت با نامش در API فرق دارد؛ بقیه‌ی دسته‌ها همان‌طور فرستاده می‌شوند.
 CATEGORY_SLUGS = {
     "rent-residential": "residential-rent",
     "rent-apartment": "apartment-rent",
     "rent-villa": "house-villa-rent",
+    "car": "light",
 }
 
 
@@ -336,7 +351,8 @@ def _walk(obj):
 
 
 def parse_detail(p: dict) -> dict:
-    out = {"description": "", "attrs": {}, "features": [], "images": [], "photos": [], "district_id": None,
+    out = {"description": "", "attrs": {}, "conditions": {}, "features": [], "images": [], "photos": [],
+           "district_id": None,
            "business_type": (p.get("webengage") or {}).get("business_type")}
     for sec in p.get("sections", []):
         for w in sec.get("widgets", []):
@@ -349,6 +365,8 @@ def parse_detail(p: dict) -> dict:
                 for it in d.get("items") or []:
                     if it.get("title"):
                         out["attrs"][norm_key(it["title"])] = it.get("value")
+            elif wt == "SCORE_ROW" and d.get("title"):  # وضعیت موتور/شاسی/بدنه در آگهی خودرو
+                out["conditions"][d["title"]] = d.get("descriptive_score") or ""
             elif wt == "GROUP_FEATURE_ROW":
                 out["features"] += [it.get("title") for it in d.get("items") or [] if it.get("title")]
             elif d.get("title") and d.get("value") is not None:
@@ -365,6 +383,11 @@ def parse_detail(p: dict) -> dict:
                     ids = (((form.get("data") or {}).get("districts") or {}).get("repeated_string") or {}).get("value")
                     if ids and not out["district_id"]:
                         out["district_id"] = ids[0]
+    if not out["description"]:  # گاهی توضیحات فقط داخل یک بخش بازشونده است
+        for d in _walk(p):
+            if d.get("widget_type") == "DESCRIPTION_ROW" and (d.get("data") or {}).get("text"):
+                out["description"] = d["data"]["text"]
+                break
     out["convertible"] = "قابل تبدیل" in json.dumps(p, ensure_ascii=False)
     # آخرین راه: هر ویجتی که هم credit و هم rent دارد
     out["slider"] = None
@@ -459,9 +482,13 @@ def jaccard(a: set, b: set) -> float:
     return len(a & b) / len(a | b) if a and b else 0.0
 
 
-def same_house(x: dict, y: dict, sx: set, sy: set) -> bool:
+def shared_images(x: dict, y: dict) -> int:
     hx, hy = x["img_hashes"], y["img_hashes"]
-    shared = sum(1 for h in hx if any(hamming(h, g) <= 6 for g in hy)) if hx and hy else 0
+    return sum(1 for h in hx if any(hamming(h, g) <= 6 for g in hy)) if hx and hy else 0
+
+
+def same_house(x: dict, y: dict, sx: set, sy: set) -> bool:
+    shared = shared_images(x, y)
     if shared >= 3:
         return True
 
@@ -486,7 +513,9 @@ def same_house(x: dict, y: dict, sx: set, sy: set) -> bool:
             or (text >= 0.6 and (area_close or not known("area"))))
 
 
-def cluster(listings: list[dict]) -> list[list[dict]]:
+def cluster(listings: list[dict], same=same_house, key="area",
+            tol=lambda v: max(2, 0.03 * v), pair_unknown=True) -> list[list[dict]]:
+    """آگهی‌های یک مورد را گروه می‌کند. جفت‌های کاندید: عکس مشترک، یا مقدار key نزدیک (در حد tol)."""
     parent = list(range(len(listings)))
 
     def find(i):
@@ -496,7 +525,6 @@ def cluster(listings: list[dict]) -> list[list[dict]]:
         return i
 
     sh = [shingles(l["title"] + " " + l["description"]) for l in listings]
-    # جفت‌های کاندید: عکس مشترک (با ایندکس باند) یا متراژ نزدیک
     cand = set()
     bands: dict = {}
     for i, l in enumerate(listings):
@@ -507,17 +535,18 @@ def cluster(listings: list[dict]) -> list[list[dict]]:
         if len(members) < 40:  # بایت‌های خیلی رایج اطلاعاتی ندارند
             m = sorted(members)
             cand.update((a, b) for k, a in enumerate(m) for b in m[k + 1:])
-    by_area = sorted((l["area"], i) for i, l in enumerate(listings) if l["area"])
-    for k, (ar, i) in enumerate(by_area):
-        for ar2, j in by_area[k + 1:]:
-            if ar2 - ar > max(2, 0.03 * ar):
+    by_key = sorted((l[key], i) for i, l in enumerate(listings) if l.get(key))
+    for k, (v, i) in enumerate(by_key):
+        for v2, j in by_key[k + 1:]:
+            if v2 - v > tol(v):
                 break
             cand.add((min(i, j), max(i, j)))
-    no_area = [i for i, l in enumerate(listings) if not l["area"]]
-    cand.update((min(i, j), max(i, j)) for i in no_area for j in range(len(listings)) if i != j)
+    if pair_unknown:
+        no_key = [i for i, l in enumerate(listings) if not l.get(key)]
+        cand.update((min(i, j), max(i, j)) for i in no_key for j in range(len(listings)) if i != j)
 
     for i, j in cand:
-        if find(i) != find(j) and same_house(listings[i], listings[j], sh[i], sh[j]):
+        if find(i) != find(j) and same(listings[i], listings[j], sh[i], sh[j]):
             parent[find(i)] = find(j)
     groups: dict = {}
     for i, l in enumerate(listings):
@@ -569,6 +598,7 @@ def open_db(path: str) -> sqlite3.Connection:
             first_seen REAL, last_seen REAL, detail_at REAL, run INTEGER);
         CREATE TABLE IF NOT EXISTS notified(token TEXT PRIMARY KEY, best_cost INTEGER, at REAL);
         CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL);
+        CREATE TABLE IF NOT EXISTS baselines(search TEXT PRIMARY KEY, at REAL);
     """)
     return db
 
@@ -594,12 +624,16 @@ background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1
 .tag.new{border-color:var(--new);color:var(--new)}
 details{grid-column:1/-1;font-size:.85rem;color:var(--muted)}details a{color:var(--brand)}
 summary{cursor:pointer}h3{margin:36px 0 12px;font-size:1rem;color:var(--muted)}
+.cost span{display:block}.cost b.meh{color:var(--muted)}
+nav{display:flex;flex-wrap:wrap;gap:6px 18px;margin:0 0 8px}nav a{color:var(--brand)}
+h2.sec{font-size:1.3rem;margin:40px 0 2px}section:first-of-type h2.sec{margin-top:8px}
 @media (max-width:600px){.house{grid-template-columns:80px 1fr}.house img{width:80px;height:64px}
 .cost{grid-column:1/-1;text-align:right}}
 """
 
 
-def render(groups: list[tuple[dict, list[dict], bool, bool]], cfg: dict, stats: dict) -> str:
+def render_rent(groups: list[tuple[dict, list[dict], bool, bool]], cfg: dict, stats: dict) -> tuple[str, str]:
+    """کارت‌های بخش اجاره و خط توضیح زیر عنوانش."""
     def card(best, group, suspicious, is_new):
         tags = []
         if is_new:
@@ -636,19 +670,35 @@ def render(groups: list[tuple[dict, list[dict], bool, bool]], cfg: dict, stats: 
     if bad:
         body += "<h3>قیمت توافقی یا غیرواقعی</h3>" + "".join(card(*g) for g in bad)
     if not groups:
-        body = "<p>آگهی‌ای با این فیلترها پیدا نشد. فیلترهای آدرس جست‌وجو یا بخش filters در config.json را بازتر کن.</p>"
-    sub = (f"{fa_digits(stats['houses'])} خانه از {fa_digits(stats['posts'])} آگهی "
-           f"(به‌روزرسانی {fa_digits(datetime.now(ZoneInfo(cfg['timezone'])).strftime('%H:%M'))}). "
+        body = NOTHING_FOUND
+    sub = (f"{fa_digits(stats['groups'])} خانه از {fa_digits(stats['posts'])} آگهی، ارزان‌ترین اول. "
            f"هزینه‌ی معادل = اجاره + {rate}٪ ودیعه در ماه.")
+    return body, sub
+
+
+NOTHING_FOUND = ("<p>آگهی‌ای با این فیلترها پیدا نشد. فیلترهای آدرس جست‌وجو یا بخش filters "
+                 "در config.json را بازتر کن.</p>")
+
+
+def render_page(sections: list[tuple[str, str, str]], cfg: dict) -> str:
+    """sections: (نام جست‌وجو، کارت‌ها، خط توضیح)؛ هر جست‌وجوی فعال یک بخش."""
+    now = fa_digits(datetime.now(ZoneInfo(cfg["timezone"])).strftime("%H:%M"))
+    nav = ("<nav>" + "".join(f'<a href="#s{i}">{html.escape(name)}</a>' for i, (name, _, _) in enumerate(sections))
+           + "</nav>") if len(sections) > 1 else ""
+    body = "".join(f'<section id="s{i}"><h2 class="sec">{html.escape(name)}</h2><p class="sub">{sub}</p>{cards}</section>'
+                   for i, (name, cards, sub) in enumerate(sections))
     return (f'<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">'
-            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>خانه‌های اجاره‌ای</title>'
-            f'<style>{CSS}</style></head><body><main><h1>خانه‌های اجاره‌ای، ارزان‌ترین اول</h1>'
-            f'<p class="sub">{sub}</p>{body}</main></body></html>')
+            f'<meta name="viewport" content="width=device-width,initial-scale=1"><title>آگهی‌های دیوار</title>'
+            f'<style>{CSS}</style></head><body><main><h1>آگهی‌های دیوار</h1>'
+            f'<p class="sub">به‌روزرسانی {now}</p>{nav}{body}</main></body></html>')
 
 
 # ------------------------------------------------------------------ تلگرام
 
 def alert_text(reason: str, best: dict, n: int) -> str:
+    if best.get("kind", "rent") != "rent":
+        import goods
+        return goods.alert_text(reason, best, n)
     extra = f"\n({fa_digits(n)} آگهی از همین خانه، ارزان‌ترین:)" if n > 1 else ""
     year = f"\nسال ساخت: {fa_digits(best['year'])}" if best.get("year") else ""
     return (f"<b>{reason}</b>{extra}\n{html.escape(best['title'])}\n{html.escape(best['district'])}"
@@ -714,44 +764,57 @@ def send_alert(cfg: dict, dv: Divar, reason: str, best: dict, n: int) -> bool:
 
 # ------------------------------------------------------------------ اجرای اصلی
 
-def run(cfg: dict):
-    dv = Divar(cfg["request_interval_seconds"])
-    db = open_db(cfg["db_path"])
-    now = time.time()
-    # پایه فقط وقتی ثبت‌شده حساب می‌شود که یک اجرا تا آخر رفته باشد (notified پر شده باشد)؛
-    # اجرای نیمه‌کاره نباید باعث شود دور بعد همه‌ی خانه‌ها «جدید» اعلان شوند.
-    first_run = db.execute("SELECT COUNT(*) FROM notified").fetchone()[0] == 0
-    run_id = db.execute("INSERT INTO runs(at) VALUES(?)", (now,)).lastrowid
-    refresh = cfg["detail_refresh_hours"] * 3600
+def search_cfg(cfg: dict, search: dict) -> dict:
+    """تنظیمات مؤثر یک جست‌وجو: تنظیمات کلی ← پیش‌فرض نوعش ← خود جست‌وجو."""
+    sc = json.loads(json.dumps({k: v for k, v in cfg.items() if k != "searches"}))
+    sc.update(json.loads(json.dumps(KIND_DEFAULTS[search["kind"]])))
+    for k, v in search.items():
+        if k == "filters":
+            sc["filters"] = {**(sc.get("filters") or {}), **v}
+        else:
+            sc[k] = v
+    return sc
 
-    for url in cfg["search_urls"]:
+
+def builder(kind: str):
+    if kind == "rent":
+        return build_listing
+    import goods
+    return goods.build_car if kind == "car" else goods.build_pc
+
+
+def crawl(dv: Divar, db, search: dict, sc: dict, now: float, run_id: int, seen: dict):
+    """آگهی‌های یک جست‌وجو را می‌خواند و در posts ذخیره می‌کند؛ seen: توکن → نام جست‌وجو."""
+    build, refresh = builder(search["kind"]), sc["detail_refresh_hours"] * 3600
+    for url in search["urls"]:
         body, warns = url_to_body(url)
         for w in warns:
             print("  !", w)
-        print(f"جست‌وجو: {url}")
-        total, cap = dv.count(body), cfg["max_pages"] * 24
+        print(f"جست‌وجو ({search['name']}): {url}")
+        total, cap = dv.count(body), sc["max_pages"] * 24
         if total is not None:
-            note = f"؛ با max_pages={cfg['max_pages']} حداکثر {fa_digits(f'{cap:,}')} تا خوانده می‌شود" if total > cap else ""
+            note = f"؛ با max_pages={sc['max_pages']} حداکثر {fa_digits(f'{cap:,}')} تا خوانده می‌شود" if total > cap else ""
             print(f"  حدود {fa_digits(f'{total:,}')} آگهی{note}")
-        for row in iter_search(dv, body, cfg["max_pages"]):
+        for row in iter_search(dv, body, sc["max_pages"]):
             info = row_info(row)
             if not info["token"]:
                 continue
+            seen[info["token"]] = search["name"]
             old = db.execute("SELECT data, sig, detail_at FROM posts WHERE token=?", (info["token"],)).fetchone()
-            if old and old[1] == info["sig"] and now - (old[2] or 0) < refresh:
+            if (old and old[1] == info["sig"] and now - (old[2] or 0) < refresh
+                    and json.loads(old[0]).get("kind", "rent") == search["kind"]):
                 db.execute("UPDATE posts SET last_seen=?, run=? WHERE token=?", (now, run_id, info["token"]))
                 continue
             try:
-                det = parse_detail(dv.detail(info["token"]))
+                listing = build(info, parse_detail(dv.detail(info["token"])))
             except Exception as e:
                 print(f"  ! جزئیات {info['token']} گرفته نشد: {e}")
                 continue
-            listing = build_listing(info, det)
             prev = json.loads(old[0]) if old else None
             if prev and prev.get("images") == listing["images"]:
                 listing["img_hashes"] = prev.get("img_hashes", [])
             else:
-                for u in listing["images"][: cfg["max_images_per_post"]]:
+                for u in listing["images"][: sc["max_images_per_post"]]:
                     h = dhash(dv.image(u))
                     if h is not None:
                         listing["img_hashes"].append(h)
@@ -763,41 +826,100 @@ def run(cfg: dict):
             print(f"  + {listing['title'][:50]}")
         db.commit()
 
-    rows = db.execute("SELECT data, first_seen FROM posts WHERE run=?", (run_id,)).fetchall()
-    listings = []
-    for data, first_seen in rows:
-        l = json.loads(data)
-        l["cost"] = monthly_cost(l, cfg["conversion_rate_monthly"])
-        l["is_new"] = first_seen >= now
-        if passes_filters(l, cfg):
-            listings.append(l)
 
-    groups, alerts = [], []
-    for g in cluster(listings):
-        best, suspicious = pick_best(g, cfg)
-        is_new = all(l["is_new"] for l in g)
-        groups.append((best, g, suspicious, is_new))
-        if suspicious:
-            continue
-        tokens = [l["token"] for l in g]
-        marks = ",".join("?" * len(tokens))
-        prev = db.execute(f"SELECT MIN(best_cost) FROM notified WHERE token IN ({marks})", tokens).fetchone()[0]
-        reason = "خانه‌ی جدید" if prev is None else ("قیمت بهتر" if best["cost"] < prev * 0.99 else None)
-        if reason:
-            alerts.append((reason, best, len(g)))
-            db.executemany("INSERT OR REPLACE INTO notified VALUES(?,?,?)", [(t, best["cost"], now) for t in tokens])
+def group_listings(kind: str, items: list[dict], sc: dict) -> tuple[list, str]:
+    """فیلتر، ارزش‌گذاری و یکی‌کردن تکراری‌ها → [(best, group, suspicious, is_new)] و خط توضیح بخش."""
+    if kind == "rent":
+        for l in items:
+            l["cost"] = monthly_cost(l, sc["conversion_rate_monthly"])
+        kept = [l for l in items if passes_filters(l, sc)]
+        groups = []
+        for g in cluster(kept):
+            best, suspicious = pick_best(g, sc)
+            groups.append((best, g, suspicious, all(l["is_new"] for l in g)))
+        return groups, ""
+    import goods
+    pool = [l for l in items if not goods.excluded(l, sc)]
+    method = goods.valuate(pool, kind, sc)  # مدل قیمت روی کل بازار، نه فقط بازه‌ی فیلترها
+    kept = [l for l in pool if goods.in_range(l, sc)]
+    if kind == "car":
+        clusters = cluster(kept, same=goods.same_car, key="km", tol=lambda v: 0, pair_unknown=False)
+    else:
+        clusters = cluster(kept, same=goods.same_pc, key="price", tol=lambda v: 0, pair_unknown=False)
+    groups = []
+    for g in clusters:
+        ok = [l for l in g if not l["suspicious"]]
+        best = min(ok, key=lambda l: l["price"]) if ok else g[0]
+        groups.append((best, g, not ok, all(l["is_new"] for l in g)))
+    groups.sort(key=lambda g: goods.sort_key(g[0]))
+    return groups, method
+
+
+def run(cfg: dict):
+    dv = Divar(cfg["request_interval_seconds"])
+    db = open_db(cfg["db_path"])
+    now = time.time()
+    searches = [s for s in cfg["searches"] if s["enabled"]]
+    # پایه به‌ازای هر جست‌وجو ثبت می‌شود: اجرای اول یک جست‌وجوی تازه فقط پایه را ثبت می‌کند و پیام نمی‌دهد.
+    # پایه فقط وقتی ثبت می‌شود که اجرا تا آخر رفته باشد، تا اجرای نیمه‌کاره باعث سیل پیام نشود.
+    baselined = {r[0] for r in db.execute("SELECT search FROM baselines")}
+    if not baselined and db.execute("SELECT 1 FROM notified LIMIT 1").fetchone():
+        # دیتابیس نسخه‌ی قبل (فقط اجاره) که پایه‌اش را قبلاً ثبت کرده
+        baselined = {s["name"] for s in cfg["searches"] if s["kind"] == "rent"}
+        db.executemany("INSERT OR IGNORE INTO baselines VALUES(?,?)", [(n, now) for n in baselined])
+    run_id = db.execute("INSERT INTO runs(at) VALUES(?)", (now,)).lastrowid
+
+    seen: dict = {}
+    for s in searches:
+        crawl(dv, db, s, search_cfg(cfg, s), now, run_id, seen)
+
+    by_search: dict = {}
+    for token, data, first_seen in db.execute("SELECT token, data, first_seen FROM posts WHERE run=?", (run_id,)):
+        if token in seen:
+            l = json.loads(data)
+            l.setdefault("kind", "rent")
+            l["is_new"] = first_seen >= now
+            by_search.setdefault(seen[token], []).append(l)
+
+    sections, alerts = [], []
+    for s in searches:
+        sc, items = search_cfg(cfg, s), by_search.get(s["name"], [])
+        groups, method = group_listings(s["kind"], items, sc)
+        found = []
+        for best, g, suspicious, _ in groups:
+            if suspicious:
+                continue
+            tokens = [l["token"] for l in g]
+            marks = ",".join("?" * len(tokens))
+            prev = db.execute(f"SELECT MIN(best_cost) FROM notified WHERE token IN ({marks})", tokens).fetchone()[0]
+            reason = NEW_REASON[s["kind"]] if prev is None else ("قیمت بهتر" if best["cost"] < prev * 0.99 else None)
+            if reason:
+                found.append((reason, best, len(g)))
+                db.executemany("INSERT OR REPLACE INTO notified VALUES(?,?,?)", [(t, best["cost"], now) for t in tokens])
+        if s["name"] in baselined:
+            alerts += found
+        else:
+            db.execute("INSERT OR IGNORE INTO baselines VALUES(?,?)", (s["name"], now))
+            print(f"اجرای اول «{s['name']}» بود؛ برای جلوگیری از سیل پیام، اعلان تلگرامش از اجرای بعدی فرستاده می‌شود.")
+        stats = {"groups": len(groups), "posts": sum(len(g[1]) for g in groups)}
+        if s["kind"] == "rent":
+            cards, sub = render_rent(groups, sc, stats)
+        else:
+            import goods
+            cards = goods.render_section(groups, s["kind"]) or NOTHING_FOUND
+            sub = f"{fa_digits(stats['groups'])} مورد از {fa_digits(stats['posts'])} آگهی، باارزش‌ترین اول. {method}"
+        sections.append((s["name"], cards, sub))
+        print(f"{s['name']}: {len(items)} آگهی → {len(groups)} مورد، {len(found)} مورد جدید یا ارزان‌تر.")
     db.commit()
 
-    Path(cfg["report_path"]).write_text(
-        render(groups, cfg, {"houses": len(groups), "posts": len(listings)}), encoding="utf-8")
-    print(f"\n{len(listings)} آگهی → {len(groups)} خانه. گزارش: {Path(cfg['report_path']).resolve()}")
-
-    if first_run:
-        print("اجرای اول بود؛ برای جلوگیری از سیل پیام، اعلان تلگرام از اجرای بعدی فرستاده می‌شود.")
-        return
+    Path(cfg["report_path"]).write_text(render_page(sections, cfg), encoding="utf-8")
+    print(f"گزارش: {Path(cfg['report_path']).resolve()}")
     for reason, best, n in alerts:
         send_alert(cfg, dv, reason, best, n)
     print(f"{len(alerts)} اعلان.")
+
+
+NEW_REASON = {"rent": "خانه‌ی جدید", "car": "خودروی جدید", "pc": "کیس جدید"}
 
 
 def load_config(path: str) -> dict:
@@ -816,8 +938,27 @@ def load_config(path: str) -> dict:
     for key, env in (("bot_token", "TELEGRAM_BOT_TOKEN"), ("chat_id", "TELEGRAM_CHAT_ID")):
         if os.environ.get(env):
             cfg["telegram"][key] = os.environ[env]
-    if not cfg["search_urls"]:
-        sys.exit("در config.json حداقل یک آدرس در search_urls بگذار.")
+    # search_urls (قالب قدیمی) یعنی یک جست‌وجوی اجاره
+    raw = cfg["searches"] or ([{"kind": "rent", "urls": cfg["search_urls"]}] if cfg["search_urls"] else [])
+    searches = []
+    for s in raw:
+        s = dict(s)
+        s.setdefault("kind", "rent")
+        if s["kind"] not in KINDS:
+            sys.exit(f"نوع جست‌وجوی «{s['kind']}» شناخته نشد؛ یکی از {', '.join(KINDS)} بگذار.")
+        s.setdefault("name", KIND_NAMES[s["kind"]])
+        s.setdefault("enabled", True)
+        url = s.pop("url", None)
+        s["urls"] = s.get("urls") or ([url] if url else [])
+        if not s["urls"]:
+            sys.exit(f"جست‌وجوی «{s['name']}» آدرس (url) ندارد.")
+        searches.append(s)
+    names = [s["name"] for s in searches]
+    if len(set(names)) != len(names):
+        sys.exit("نام جست‌وجوها (name) باید متفاوت باشد.")
+    if not any(s["enabled"] for s in searches):
+        sys.exit("در config.json هیچ جست‌وجوی فعالی نیست؛ دست‌کم یکی از searches را enabled: true کن.")
+    cfg["searches"] = searches
     return cfg
 
 
@@ -848,21 +989,31 @@ def should_run(cfg: dict) -> tuple[bool, str]:
     return True, ""
 
 
-def send_test(cfg: dict):
-    """یک آگهی واقعی از اولین جست‌وجو را با قالب اعلان‌ها به تلگرام می‌فرستد؛ به دیتابیس دست نمی‌زند."""
+def send_test(cfg: dict, name: str | None = None):
+    """یک آگهی واقعی از یک جست‌وجوی فعال را با قالب اعلان‌ها به تلگرام می‌فرستد؛ به دیتابیس دست نمی‌زند."""
     tg = cfg["telegram"]
     if not tg.get("bot_token") or not tg.get("chat_id"):
         sys.exit("توکن یا chat_id تلگرام تنظیم نشده است.")
+    active = [s for s in cfg["searches"] if s["enabled"] and (name is None or s["name"] == name)]
+    if not active:
+        sys.exit(f"جست‌وجوی فعالی با نام «{name}» نیست.")
+    s = active[0]
+    sc, build = search_cfg(cfg, s), builder(s["kind"])
     dv = Divar(cfg["request_interval_seconds"])
-    body, _ = url_to_body(cfg["search_urls"][0])
+    body, _ = url_to_body(s["urls"][0])
     for row in iter_search(dv, body, 1):
         info = row_info(row)
         if not info["token"]:
             continue
-        l = build_listing(info, parse_detail(dv.detail(info["token"])))
-        l["cost"] = monthly_cost(l, cfg["conversion_rate_monthly"])
-        if l["cost"] and l["cost"] >= cfg["min_plausible_monthly_cost"]:
-            break
+        l = build(info, parse_detail(dv.detail(info["token"])))
+        if s["kind"] == "rent":
+            l["cost"] = monthly_cost(l, cfg["conversion_rate_monthly"])
+            if l["cost"] and l["cost"] >= cfg["min_plausible_monthly_cost"]:
+                break
+        else:
+            import goods
+            if l["price"] and not goods.excluded(l, sc):
+                break
     else:
         sys.exit("آگهی‌ای برای پیام تست پیدا نشد.")
     if not send_alert(cfg, dv, "پیام تست", l, 1):
@@ -871,17 +1022,18 @@ def send_test(cfg: dict):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="کرال آگهی‌های اجاره دیوار با حذف تکراری‌ها")
+    ap = argparse.ArgumentParser(description="کرال آگهی‌های دیوار با حذف تکراری‌ها و ارزش‌گذاری")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--scheduled", action="store_true",
                     help="فقط اگر طبق schedule در config وقتش باشد اجرا کن (برای cron و GitHub Actions)")
     ap.add_argument("--loop", nargs="?", type=float, const=0, default=None,
                     help="مدام طبق schedule اجرا کن؛ عدد اختیاری interval_minutes را عوض می‌کند")
     ap.add_argument("--test-telegram", action="store_true", help="فقط یک پیام نمونه به تلگرام بفرست")
+    ap.add_argument("--search", help="با --test-telegram: نام جست‌وجو (پیش‌فرض: اولین جست‌وجوی فعال)")
     args = ap.parse_args()
     cfg = load_config(args.config)
     if args.test_telegram:
-        return send_test(cfg)
+        return send_test(cfg, args.search)
     if args.loop is None:
         ok, why = should_run(cfg) if args.scheduled else (True, "")
         if not ok:
